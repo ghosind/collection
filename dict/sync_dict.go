@@ -113,10 +113,15 @@ func (d *SyncDict[K, V]) get(key K, val V) (V, bool) {
 	return e.Load(val)
 }
 
-func (d *SyncDict[K, V]) swap(key K, val V, ignore bool) (*V, bool) {
+func (d *SyncDict[K, V]) swap(key K, val V, replaceOnly bool) *V {
 	read := d.loadReadOnly()
 	if e, ok := read.M[key]; ok {
-		return e.TrySwap(&val)
+		if replaceOnly {
+			return e.TryReplace(&val)
+		}
+		if prev, swapped := e.TrySwap(&val); swapped {
+			return prev
+		}
 	}
 
 	d.mu.Lock()
@@ -124,24 +129,28 @@ func (d *SyncDict[K, V]) swap(key K, val V, ignore bool) (*V, bool) {
 
 	read = d.loadReadOnly()
 	if e, ok := read.M[key]; ok {
+		if replaceOnly {
+			return e.TryReplace(&val)
+		}
 		if e.UnexpungeLocked() {
 			d.dirty[key] = e
 		}
-		if v := e.SwapLocked(&val); v != nil {
-			return v, true
+		return e.SwapLocked(&val)
+	}
+	if e, ok := d.dirty[key]; ok {
+		if replaceOnly {
+			return e.TryReplace(&val)
 		}
-	} else if e, ok := d.dirty[key]; ok {
-		if v := e.SwapLocked(&val); v != nil {
-			return v, true
-		}
-	} else if !ignore {
+		return e.SwapLocked(&val)
+	}
+	if !replaceOnly {
 		if !read.Amended {
 			d.dirtyLocked()
 			d.read.Store(&internal.SyncReadOnly[K, V]{M: read.M, Amended: true})
 		}
 		d.dirty[key] = internal.NewSyncEntry(val, d.expunged)
 	}
-	return nil, false
+	return nil
 }
 
 // // Clear removes all key-value pairs in this dictionary.
@@ -297,12 +306,10 @@ func (d *SyncDict[K, V]) Keys() []K {
 
 // Put associate the specified value with the specified key in this dictionary.
 func (d *SyncDict[K, V]) Put(key K, val V) V {
-	prev, ok := d.swap(key, val, false)
-	if ok {
+	if prev := d.swap(key, val, false); prev != nil {
 		return *prev
-	} else {
-		return d.zero
 	}
+	return d.zero
 }
 
 // Remove removes the key-value pair with the specified key.
@@ -332,12 +339,10 @@ func (d *SyncDict[K, V]) Remove(key K) V {
 
 // Replace replaces the value for the specified key only if it is currently in this dictionary.
 func (d *SyncDict[K, V]) Replace(key K, val V) (V, bool) {
-	prev, ok := d.swap(key, val, true)
-	if ok {
-		return *prev, ok
-	} else {
-		return d.zero, ok
+	if prev := d.swap(key, val, true); prev != nil {
+		return *prev, true
 	}
+	return d.zero, false
 }
 
 // Size returns the number of key-value pairs in this dictionary.
