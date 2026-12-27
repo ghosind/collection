@@ -10,11 +10,17 @@ import (
 	"github.com/ghosind/collection/internal"
 )
 
+// A nonzero-sized value gives the expunged marker a unique address.
+type syncSetValue byte
+
+var syncSetPresent syncSetValue
+var syncSetExpunged = new(syncSetValue)
+
 // SyncSet is a thread-safe set implementation that based on sync.Map.
 type SyncSet[T comparable] struct {
 	mu     sync.Mutex
-	read   atomic.Pointer[internal.SyncReadOnly[T, empty]]
-	dirty  map[T]*internal.SyncEntry[empty]
+	read   atomic.Pointer[internal.SyncReadOnly[T, syncSetValue]]
+	dirty  map[T]*internal.SyncEntry[syncSetValue]
 	misses int
 }
 
@@ -29,11 +35,11 @@ func NewSyncSet[T comparable]() *SyncSet[T] {
 // provided collection.
 func NewSyncSetFrom[T comparable](c ...T) *SyncSet[T] {
 	s := new(SyncSet[T])
-	m := make(map[T]*internal.SyncEntry[empty], len(c))
+	m := make(map[T]*internal.SyncEntry[syncSetValue], len(c))
 	for _, e := range c {
-		m[e] = internal.NewSyncEntry(emptyZero, nilEmpty)
+		m[e] = internal.NewSyncEntry(syncSetPresent, syncSetExpunged)
 	}
-	s.read.Store(&internal.SyncReadOnly[T, empty]{M: m})
+	s.read.Store(&internal.SyncReadOnly[T, syncSetValue]{M: m})
 
 	return s
 }
@@ -42,77 +48,61 @@ func NewSyncSetFrom[T comparable](c ...T) *SyncSet[T] {
 func (s *SyncSet[T]) Add(val T) bool {
 	read := s.loadReadOnly()
 	if e, ok := read.M[val]; ok {
-		_, ok := e.TrySwap(&emptyZero)
-		return !ok
+		if prev, swapped := e.TrySwap(&syncSetPresent); swapped {
+			return prev == nil
+		}
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	read = s.loadReadOnly()
+	return s.addLocked(val, &read)
+}
+
+// AddAll adds all of the elements to this collection.
+func (s *SyncSet[T]) AddAll(c ...T) bool {
+	changed := false
+	locked := false
+
+	read := s.loadReadOnly()
+	for _, val := range c {
+		if !locked {
+			if e, ok := read.M[val]; ok {
+				if prev, swapped := e.TrySwap(&syncSetPresent); swapped {
+					changed = changed || prev == nil
+					continue
+				}
+			}
+
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			locked = true
+			read = s.loadReadOnly()
+		}
+		if s.addLocked(val, &read) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (s *SyncSet[T]) addLocked(val T, read *internal.SyncReadOnly[T, syncSetValue]) bool {
 	if e, ok := read.M[val]; ok {
 		if e.UnexpungeLocked() {
 			s.dirty[val] = e
 		}
-		if v := e.SwapLocked(&emptyZero); v != nil {
-			return false
-		}
-	} else if e, ok := s.dirty[val]; ok {
-		if v := e.SwapLocked(&emptyZero); v != nil {
-			return false
-		}
-	} else {
-		if !read.Amended {
-			s.dirtyLocked()
-			s.read.Store(&internal.SyncReadOnly[T, empty]{M: read.M, Amended: true})
-		}
-		s.dirty[val] = internal.NewSyncEntry(emptyZero, nilEmpty)
+		return e.SwapLocked(&syncSetPresent) == nil
 	}
+	if e, ok := s.dirty[val]; ok {
+		return e.SwapLocked(&syncSetPresent) == nil
+	}
+	if !read.Amended {
+		s.dirtyLocked()
+		read.Amended = true
+		s.read.Store(&internal.SyncReadOnly[T, syncSetValue]{M: read.M, Amended: true})
+	}
+	s.dirty[val] = internal.NewSyncEntry(syncSetPresent, syncSetExpunged)
 	return true
-}
-
-// AddAll adds all of the elements in the this collection.
-func (s *SyncSet[T]) AddAll(c ...T) bool {
-	isChange := false
-	isLocked := false
-
-	read := s.loadReadOnly()
-	for _, val := range c {
-		if e, ok := read.M[val]; ok {
-			_, ok := e.TrySwap(&emptyZero)
-			return !ok
-		}
-
-		if !isLocked {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			isLocked = true
-
-			read = s.loadReadOnly()
-		}
-
-		if e, ok := read.M[val]; ok {
-			if e.UnexpungeLocked() {
-				s.dirty[val] = e
-			}
-			if v := e.SwapLocked(&emptyZero); v != nil {
-				continue
-			}
-		} else if e, ok := s.dirty[val]; ok {
-			if v := e.SwapLocked(&emptyZero); v != nil {
-				continue
-			}
-		} else {
-			if !read.Amended {
-				s.dirtyLocked()
-				s.read.Store(&internal.SyncReadOnly[T, empty]{M: read.M, Amended: true})
-			}
-			s.dirty[val] = internal.NewSyncEntry(emptyZero, nilEmpty)
-		}
-		isChange = true
-	}
-
-	return isChange
 }
 
 // Clear removes all of the elements from this collection.
@@ -125,7 +115,7 @@ func (s *SyncSet[T]) Clear() {
 		s.dirty = nil
 		s.misses = 0
 	}
-	read = internal.SyncReadOnly[T, empty]{M: make(map[T]*internal.SyncEntry[empty])}
+	read = internal.SyncReadOnly[T, syncSetValue]{M: make(map[T]*internal.SyncEntry[syncSetValue])}
 	copyRead := read
 	s.read.Store(&copyRead)
 }
@@ -147,7 +137,7 @@ func (s *SyncSet[T]) Contains(e T) bool {
 	if !ok {
 		return false
 	}
-	_, ok = entry.Load(emptyZero)
+	_, ok = entry.Load(syncSetPresent)
 	return ok
 }
 
@@ -161,7 +151,7 @@ func (s *SyncSet[T]) ContainsAll(c ...T) bool {
 		if !ok {
 			return false
 		}
-		_, ok = e.Load(emptyZero)
+		_, ok = e.Load(syncSetPresent)
 		if !ok {
 			return false
 		}
@@ -184,7 +174,7 @@ func (s *SyncSet[T]) Equals(o any) bool {
 	oc := 0
 
 	for k, e := range read.M {
-		_, ok := e.Load(emptyZero)
+		_, ok := e.Load(syncSetPresent)
 		if !ok {
 			continue
 		}
@@ -194,14 +184,14 @@ func (s *SyncSet[T]) Equals(o any) bool {
 		if !ok {
 			return false
 		}
-		_, ok = oe.Load(emptyZero)
+		_, ok = oe.Load(syncSetPresent)
 		if !ok {
 			return false
 		}
 	}
 
 	for _, e := range oRead.M {
-		_, ok := e.Load(emptyZero)
+		_, ok := e.Load(syncSetPresent)
 		if !ok {
 			continue
 		}
@@ -222,7 +212,7 @@ func (s *SyncSet[T]) IsEmpty() bool {
 	}
 
 	for _, e := range read.M {
-		_, ok := e.Load(emptyZero)
+		_, ok := e.Load(syncSetPresent)
 		if ok {
 			return false
 		}
@@ -291,7 +281,7 @@ func (s *SyncSet[T]) RemoveIf(filter func(T) bool) bool {
 	isChanged := false
 
 	for k, e := range read.M {
-		_, ok := e.Load(emptyZero)
+		_, ok := e.Load(syncSetPresent)
 		if !ok {
 			continue
 		}
@@ -315,7 +305,7 @@ func (s *SyncSet[T]) RetainAll(c ...T) bool {
 	cSet.AddAll(c...)
 
 	for k, e := range read.M {
-		_, ok := e.Load(emptyZero)
+		_, ok := e.Load(syncSetPresent)
 		if !ok {
 			continue
 		}
@@ -335,7 +325,7 @@ func (s *SyncSet[T]) Size() int {
 	size := 0
 
 	for _, e := range read.M {
-		_, ok := e.Load(emptyZero)
+		_, ok := e.Load(syncSetPresent)
 		if ok {
 			size++
 		}
@@ -350,7 +340,7 @@ func (s *SyncSet[T]) String() string {
 	first := true
 	read := s.loadPresentReadOnly()
 	for k := range read.M {
-		_, ok := read.M[k].Load(emptyZero)
+		_, ok := read.M[k].Load(syncSetPresent)
 		if ok {
 			if !first {
 				buf.WriteString(" ")
@@ -369,7 +359,7 @@ func (s *SyncSet[T]) ToSlice() []T {
 	slice := make([]T, 0, len(read.M))
 
 	for k, e := range read.M {
-		_, ok := e.Load(emptyZero)
+		_, ok := e.Load(syncSetPresent)
 		if ok {
 			slice = append(slice, k)
 		}
@@ -393,11 +383,11 @@ func (s *SyncSet[T]) UnmarshalJSON(b []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	m := make(map[T]*internal.SyncEntry[empty])
+	m := make(map[T]*internal.SyncEntry[syncSetValue])
 	for _, item := range items {
-		m[item] = internal.NewSyncEntry(emptyZero, nilEmpty)
+		m[item] = internal.NewSyncEntry(syncSetPresent, syncSetExpunged)
 	}
-	s.read.Store(&internal.SyncReadOnly[T, empty]{M: m})
+	s.read.Store(&internal.SyncReadOnly[T, syncSetValue]{M: m})
 	s.dirty = nil
 	s.misses = 0
 
@@ -407,17 +397,17 @@ func (s *SyncSet[T]) UnmarshalJSON(b []byte) error {
 // Clone returns a copy of this set.
 func (s *SyncSet[T]) Clone() collection.Set[T] {
 	read := s.loadPresentReadOnly()
-	m := make(map[T]*internal.SyncEntry[empty])
+	m := make(map[T]*internal.SyncEntry[syncSetValue])
 
 	for k, e := range read.M {
-		_, ok := e.Load(emptyZero)
+		_, ok := e.Load(syncSetPresent)
 		if ok {
-			m[k] = internal.NewSyncEntry(emptyZero, nilEmpty)
+			m[k] = internal.NewSyncEntry(syncSetPresent, syncSetExpunged)
 		}
 	}
 
 	clone := NewSyncSet[T]()
-	clone.read.Store(&internal.SyncReadOnly[T, empty]{M: m})
+	clone.read.Store(&internal.SyncReadOnly[T, syncSetValue]{M: m})
 
 	return clone
 }
@@ -428,7 +418,7 @@ func (s *SyncSet[T]) ForEach(handler func(e T) error) error {
 	read := s.loadPresentReadOnly()
 
 	for k, e := range read.M {
-		_, ok := e.Load(emptyZero)
+		_, ok := e.Load(syncSetPresent)
 		if ok {
 			if err := handler(k); err != nil {
 				return err
@@ -439,20 +429,20 @@ func (s *SyncSet[T]) ForEach(handler func(e T) error) error {
 	return nil
 }
 
-func (s *SyncSet[T]) loadReadOnly() internal.SyncReadOnly[T, empty] {
+func (s *SyncSet[T]) loadReadOnly() internal.SyncReadOnly[T, syncSetValue] {
 	if p := s.read.Load(); p != nil {
 		return *p
 	}
-	return internal.SyncReadOnly[T, empty]{}
+	return internal.SyncReadOnly[T, syncSetValue]{}
 }
 
-func (s *SyncSet[T]) loadPresentReadOnly() internal.SyncReadOnly[T, empty] {
+func (s *SyncSet[T]) loadPresentReadOnly() internal.SyncReadOnly[T, syncSetValue] {
 	read := s.loadReadOnly()
 	if read.Amended {
 		s.mu.Lock()
 		read = s.loadReadOnly()
 		if read.Amended {
-			read = internal.SyncReadOnly[T, empty]{M: s.dirty}
+			read = internal.SyncReadOnly[T, syncSetValue]{M: s.dirty}
 			copyRead := read
 			s.read.Store(&copyRead)
 			s.dirty = nil
@@ -470,7 +460,7 @@ func (s *SyncSet[T]) dirtyLocked() {
 	}
 
 	read := s.loadReadOnly()
-	s.dirty = make(map[T]*internal.SyncEntry[empty], len(read.M))
+	s.dirty = make(map[T]*internal.SyncEntry[syncSetValue], len(read.M))
 	for k, e := range read.M {
 		if !e.TryExpungeLocked() {
 			s.dirty[k] = e
@@ -484,7 +474,7 @@ func (s *SyncSet[T]) missLocked() {
 		return
 	}
 
-	s.read.Store(&internal.SyncReadOnly[T, empty]{M: s.dirty})
+	s.read.Store(&internal.SyncReadOnly[T, syncSetValue]{M: s.dirty})
 	s.dirty = nil
 	s.misses = 0
 }

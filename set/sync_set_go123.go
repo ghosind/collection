@@ -10,7 +10,7 @@ func (set *SyncSet[T]) Iter() iter.Seq[T] {
 
 	return func(yield func(T) bool) {
 		for k, e := range read.M {
-			_, ok := e.Load(emptyZero)
+			_, ok := e.Load(syncSetPresent)
 			if ok {
 				if !yield(k) {
 					break

@@ -39,6 +39,20 @@ func (e *SyncEntry[T]) TrySwap(val *T) (*T, bool) {
 	}
 }
 
+// TryReplace swaps a live value and returns the previous value, or nil if
+// the entry is deleted.
+func (e *SyncEntry[T]) TryReplace(val *T) *T {
+	for {
+		p := e.p.Load()
+		if p == nil || p == e.expunged {
+			return nil
+		}
+		if e.p.CompareAndSwap(p, val) {
+			return p
+		}
+	}
+}
+
 func (e *SyncEntry[T]) Delete() (*T, bool) {
 	for {
 		p := e.p.Load()

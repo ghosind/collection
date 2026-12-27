@@ -9,7 +9,7 @@ func (set *SyncSet[T]) Iter() <-chan T {
 	ch := make(chan T)
 	go func() {
 		for k, e := range read.M {
-			_, ok := e.Load(emptyZero)
+			_, ok := e.Load(syncSetPresent)
 			if ok {
 				ch <- k
 			}
